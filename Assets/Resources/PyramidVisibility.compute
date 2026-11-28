@@ -1,0 +1,149 @@
+#pragma kernel SettleColumns
+#pragma kernel CullStones
+
+struct Stone
+{
+    float3 center;
+    uint variation;
+};
+
+StructuredBuffer<int2> _LayoutColumns;
+StructuredBuffer<uint> _LayerStarts;
+StructuredBuffer<int2> _RemovedLayers;
+RWStructuredBuffer<int4> _SettledColumns;
+AppendStructuredBuffer<Stone> _VisibleStones;
+
+float4 _Frustum[6];
+float3 _Eye;
+float4 _Layout;
+float2 _Core;
+int _Width, _BottomLayer, _BottomOffset, _RemovedCount;
+int2 _FallingColumn;
+
+uint Variation(uint id)
+{
+    uint value = id * 747796405u + 2891336453u;
+    value = (value ^ (value >> 16)) * 2246822519u;
+    return value ^ (value >> 13);
+}
+
+int LowerBound(int rank)
+{
+    int left = 0, right = _RemovedCount;
+    while (left < right)
+    {
+        int mid = (left + right) >> 1;
+        if (_RemovedLayers[mid].x < rank)
+            left = mid + 1;
+        else
+            right = mid;
+    }
+    return left;
+}
+
+[numthreads(16, 16, 1)]
+void SettleColumns(uint3 thread : SV_DispatchThreadID)
+{
+    if (any((int2)thread.xy >= _Width))
+        return;
+    uint index = thread.y * _Width + thread.x;
+    int2 column = _LayoutColumns[index];
+    if (column.y == 0)
+    {
+        _SettledColumns[index] = 0;
+        return;
+    }
+    int bottom = _BottomLayer + (column.x < _BottomOffset ? 1 : 0);
+    int first = LowerBound(column.x);
+    int last = LowerBound(column.x + 1);
+    _SettledColumns[index] = int4(max(0, column.y - bottom - (last - first)), first, last, bottom);
+}
+
+int DepthAt(int2 tile)
+{
+    if (any(tile < 0) || any(tile >= _Width))
+        return 0;
+    return _SettledColumns[tile.y * _Width + tile.x].x;
+}
+
+bool BehindCore(float3 center)
+{
+    if (_Core.y <= 0.18)
+        return false;
+    float3 delta = center - _Eye;
+    float2 origin = _Eye.xz - float2(0, _Layout.z);
+    float a = dot(delta.xz, delta.xz);
+    float b = dot(origin, delta.xz);
+    float c = dot(origin, origin) - _Core.x * _Core.x;
+    float discriminant = b * b - a * c;
+    if (discriminant <= 0 || a < 0.0001)
+        return false;
+    float root = sqrt(discriminant);
+    float enter = max(0, (-b - root) / a);
+    float exit = min(0.995, (-b + root) / a);
+    if (enter >= exit)
+        return false;
+    float y0 = _Eye.y + enter * delta.y;
+    float y1 = _Eye.y + exit * delta.y;
+    return min(y0, y1) < _Core.y + 0.001 && max(y0, y1) > 0.18;
+}
+
+bool InFrustum(float3 center)
+{
+    [unroll] for (int p = 0; p < 6; p++)
+        if (dot(_Frustum[p].xyz, center) + _Frustum[p].w < -0.19)
+            return false;
+    return true;
+}
+
+[numthreads(16, 16, 1)]
+void CullStones(uint3 thread : SV_DispatchThreadID)
+{
+    int2 tile = (int2)thread.xy;
+    if (any(tile >= _Width))
+        return;
+    uint index = tile.y * _Width + tile.x;
+    int4 state = _SettledColumns[index];
+    if (state.x == 0)
+        return;
+
+    int neighbor = min(min(DepthAt(tile + int2(-1, 0)), DepthAt(tile + int2(1, 0))),
+        min(DepthAt(tile + int2(0, -1)), DepthAt(tile + int2(0, 1))));
+    int layer = min(neighbor, state.x - 1);
+    float2 ground = ((float2)tile - _Layout.w) * _Layout.x + float2(0, _Layout.z);
+    float halfHeight = (state.x - layer) * _Layout.y * 0.5;
+    float3 center = float3(ground.x, layer * _Layout.y + halfHeight, ground.y);
+    float3 extent = float3(_Layout.x * 0.5, halfHeight, _Layout.x * 0.5);
+    bool crossesFrustum = false;
+    [unroll] for (int p = 0; p < 6; p++)
+    {
+        float distance = dot(_Frustum[p].xyz, center) + _Frustum[p].w + 0.19;
+        float radius = dot(abs(_Frustum[p].xyz), extent);
+        if (distance < -radius)
+            return;
+        crossesFrustum = crossesFrustum || distance < radius;
+    }
+
+    int rank = _LayoutColumns[index].x;
+    int original = state.w + layer;
+    int removed = state.y;
+    for (; layer < state.x; layer++, original++)
+    {
+        while (removed < state.z && _RemovedLayers[removed].y <= original)
+        {
+            removed++;
+            original++;
+        }
+        uint variant = Variation(_LayerStarts[original] + rank);
+        float3 jitter = float3(variant & 255u, (variant >> 16) & 255u, (variant >> 8) & 255u) / 255.0 - 0.5;
+        Stone stone;
+        stone.center = float3(ground.x + jitter.x * _Layout.x * 0.92,
+            (layer + 0.5 + jitter.y * 0.94) * _Layout.y, ground.y + jitter.z * _Layout.x * 0.92);
+        if ((crossesFrustum && !InFrustum(stone.center)) || BehindCore(stone.center))
+            continue;
+        stone.variation = variant & 0x7fffffffu;
+        if (rank == _FallingColumn.x && original > _FallingColumn.y)
+            stone.variation |= 0x80000000u;
+        _VisibleStones.Append(stone);
+    }
+}
